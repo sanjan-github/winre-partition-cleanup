@@ -32,10 +32,10 @@ $GPT_MSR      = '{e3c9e316-0b5c-4db8-817d-f92df00215ae}'
 $GPT_RECOVERY = '{de94bba4-06d1-4d40-a16a-bfd50179d6ac}'
 $GPT_BASIC    = '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}'
 
-$script:WinreWasEnabled  = $false
+$script:WinreWasEnabled   = $false
 $script:WinreDisabledByUs = $false
-$script:DeletedAnyPart   = $false
-$script:NewPartCreated   = $false
+$script:DeletedAnyPart    = $false
+$script:NewPartCreated    = $false
 
 function Write-Section([string]$Title) {
     Write-Host ""
@@ -59,9 +59,13 @@ function Invoke-DiskPartScript([string[]]$Lines) {
         [System.IO.File]::WriteAllLines($tmp, $Lines, [System.Text.Encoding]::ASCII)
         $out = & diskpart.exe /s $tmp 2>&1
         $rc = $LASTEXITCODE
+        $text = ($out | Out-String)
         $out | ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
         if ($rc -ne 0) {
             throw "DiskPart exited with code $rc."
+        }
+        if ($text -match '(?i)(DiskPart has encountered an error|Virtual Disk Service error|There is no |is not valid|is not allowed|cannot |failed)') {
+            throw "DiskPart output reported an error even though exit code was 0."
         }
     } finally {
         if (Test-Path $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
@@ -95,7 +99,34 @@ function Get-ReagentInfo {
     }
 }
 
-function Get-ClassifiedPartitions([int]$DiskNumber, [string]$SysDriveLetter, [PSCustomObject]$ReInfo) {
+function Test-ValidWinreImage([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) {
+        throw "WinRE backup verification failed: '$Path' not found."
+    }
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.Length -lt 1024) {
+        throw "WinRE backup verification failed: '$Path' is unexpectedly small ($($item.Length) bytes)."
+    }
+    # Verify readability and MSWIM header signature
+    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    try {
+        $header = New-Object byte[] 5
+        $read = $fs.Read($header, 0, 5)
+        if ($read -lt 5 -or [System.Text.Encoding]::ASCII.GetString($header) -ne 'MSWIM') {
+            throw "WinRE backup verification failed: '$Path' is not a valid readable WIM image."
+        }
+    } finally {
+        $fs.Dispose()
+    }
+    $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    return [PSCustomObject]@{
+        Path   = $Path
+        Bytes  = [int64]$item.Length
+        Sha256 = $hash
+    }
+}
+
+function Get-ClassifiedPartitions([int]$DiskNumber, [string]$SysDriveLetter, [int]$OsPartNum, [PSCustomObject]$ReInfo) {
     $parts = Get-Partition -DiskNumber $DiskNumber | Sort-Object PartitionNumber
     $result = @()
     foreach ($p in $parts) {
@@ -106,33 +137,44 @@ function Get-ClassifiedPartitions([int]$DiskNumber, [string]$SysDriveLetter, [PS
         $gpt    = if ($p.GptType) { $p.GptType.ToLowerInvariant() } else { "" }
 
         $isActiveWinRE = ($ReInfo.DiskNumber -eq $DiskNumber -and $ReInfo.PartNumber -eq $p.PartitionNumber)
-        $isOsPart = ($p.DriveLetter -and ($p.DriveLetter.ToString().ToUpperInvariant() -eq $SysDriveLetter.ToUpperInvariant()))
+        $isOsPart = ($p.PartitionNumber -eq $OsPartNum) -or ($p.DriveLetter -and ($p.DriveLetter.ToString().ToUpperInvariant() -eq $SysDriveLetter.ToUpperInvariant()))
 
-        $role = "Other"
-        $protected = $false
+        $role = "Unknown / Unclassified (Blocked)"
+        $protected = $true
+        $eligibleRecovery = $false
+
         if ($gpt -eq $GPT_EFI -or $p.Type -eq 'System' -or $p.IsSystem) {
-            $role = "EFI System"
-            $protected = $true
+            $role = "EFI System (Protected)"
         } elseif ($gpt -eq $GPT_MSR -or $p.Type -eq 'Reserved') {
-            $role = "Microsoft Reserved"
-            $protected = $true
+            $role = "Microsoft Reserved (Protected)"
         } elseif ($isOsPart -or $p.IsBoot) {
-            $role = "Windows ($letter)"
-            $protected = $true
-        } elseif ($gpt -eq $GPT_RECOVERY -or $p.Type -eq 'Recovery') {
-            $role = if ($isActiveWinRE) { "Recovery [ACTIVE WinRE]" } else { "Recovery" }
+            $role = "Windows OS ($letter) (Protected)"
+        } elseif ($gpt -eq $GPT_RECOVERY) {
+            # Only explicit GPT Recovery partitions without a mounted drive letter are eligible
+            if ($letter) {
+                $role = "Recovery with Drive Letter $letter (Protected)"
+            } elseif ($isActiveWinRE) {
+                $role = "Recovery [ACTIVE WinRE]"
+                $protected = $false
+                $eligibleRecovery = $true
+            } else {
+                $role = "Recovery [Not configured for WinRE]"
+                $protected = $false
+                $eligibleRecovery = $true
+            }
         } elseif ($gpt -eq $GPT_BASIC) {
             if ($letter) {
-                $role = "Basic Data ($letter)"
-                $protected = $true
+                $role = "Basic Data ($letter) (Protected)"
             } else {
-                $role = "Unmounted OEM / Basic"
+                $role = "Unmounted Basic Data (Blocked - may contain user data)"
             }
         }
 
         $result += [PSCustomObject]@{
             PartitionNumber      = $p.PartitionNumber
+            DiskNumber           = $p.DiskNumber
             Role                 = $role
+            Size                 = [int64]$p.Size
             SizeMB               = $sizeMB
             Letter               = $letter
             Label                = $label
@@ -143,10 +185,46 @@ function Get-ClassifiedPartitions([int]$DiskNumber, [string]$SysDriveLetter, [PS
             IsBoot               = [bool]$p.IsBoot
             IsActiveWinRE        = $isActiveWinRE
             IsProtected          = $protected
-            IsRecovery           = ($gpt -eq $GPT_RECOVERY -or $p.Type -eq 'Recovery')
+            IsEligibleRecovery   = $eligibleRecovery
         }
     }
     return $result
+}
+
+function Assert-SafeToDelete([int]$DiskNumber, [int]$PartNumber, [string]$SysDriveLetter, [int]$OsPartNum, [int64]$ExpectedSize) {
+    $liveRe = Get-ReagentInfo
+    if ($liveRe.IsEnabled) {
+        throw "Pre-deletion check BLOCKED: WinRE is currently Enabled. Disable WinRE first."
+    }
+    if ($liveRe.DiskNumber -eq $DiskNumber -and $liveRe.PartNumber -eq $PartNumber) {
+        throw "Pre-deletion check BLOCKED: reagentc /info still points to Disk $DiskNumber Partition $PartNumber."
+    }
+
+    $p = Get-Partition -DiskNumber $DiskNumber -PartitionNumber $PartNumber -ErrorAction SilentlyContinue
+    if (-not $p) {
+        throw "Pre-deletion check failed: Partition $PartNumber no longer exists on Disk $DiskNumber."
+    }
+    $gpt = if ($p.GptType) { $p.GptType.ToLowerInvariant() } else { "" }
+    $vol = $p | Get-Volume -ErrorAction SilentlyContinue
+
+    if ($p.DiskNumber -ne $DiskNumber) {
+        throw "Pre-deletion check BLOCKED: Partition disk ownership mismatch."
+    }
+    if ($gpt -ne $GPT_RECOVERY) {
+        throw "Pre-deletion check BLOCKED: Partition $PartNumber GPT type ($gpt) is not a GPT Recovery Partition."
+    }
+    if ($p.IsSystem -or $p.IsBoot -or $p.Type -in @('System', 'Reserved')) {
+        throw "Pre-deletion check BLOCKED: Partition $PartNumber has System/Boot/Reserved status."
+    }
+    if ($p.PartitionNumber -eq $OsPartNum -or $p.DriveLetter -or ($vol -and $vol.DriveLetter)) {
+        throw "Pre-deletion check BLOCKED: Partition $PartNumber is mounted or matches the OS partition."
+    }
+    if ($p.Size -ne $ExpectedSize) {
+        throw "Pre-deletion check BLOCKED: Partition $PartNumber size changed unexpectedly ($($p.Size) vs $ExpectedSize)."
+    }
+    if (-not $p.NoDefaultDriveLetter) {
+        Write-Host "  Note: NoDefaultDriveLetter is False on Partition $PartNumber." -ForegroundColor Yellow
+    }
 }
 
 function Restore-WinreOnFailure {
@@ -172,7 +250,7 @@ try {
     Write-Host "Ensure important files are backed up, you have a Windows Recovery USB," -ForegroundColor Yellow
     Write-Host "and your BitLocker recovery key is saved (or BitLocker is suspended)." -ForegroundColor Yellow
 
-    # Step 2 - Detect the Windows installation disk (never hardcode Disk 0 or C:)
+    # Step 2 - Detect the Windows installation disk
     $sysDrive = $env:SystemDrive.TrimEnd(':')
     $osPart = Get-Partition -DriveLetter $sysDrive -ErrorAction Stop
     $disk = Get-Disk -Number $osPart.DiskNumber -ErrorAction Stop
@@ -199,7 +277,7 @@ try {
 
     # Step 4 & 5 - Discover partitions & identify active WinRE
     $reInfo = Get-ReagentInfo
-    $classified = Get-ClassifiedPartitions -DiskNumber $disk.Number -SysDriveLetter $sysDrive -ReInfo $reInfo
+    $classified = Get-ClassifiedPartitions -DiskNumber $disk.Number -SysDriveLetter $sysDrive -OsPartNum $osPart.PartitionNumber -ReInfo $reInfo
 
     Write-Section "PARTITIONS FOUND (DISK $($disk.Number))"
     foreach ($c in $classified) {
@@ -237,46 +315,39 @@ try {
     }
 
     $winrePath = Join-Path $env:SystemRoot "System32\Recovery\Winre.wim"
-    if (-not (Test-Path -LiteralPath $winrePath)) {
-        throw "WinRE backup verification failed: '$winrePath' was not found outside the recovery partition."
-    }
-    $winreItem = Get-Item -LiteralPath $winrePath -Force
-    if ($winreItem.Length -le 0) {
-        throw "WinRE backup verification failed: '$winrePath' is empty (0 bytes)."
-    }
-    $winreBytes = [int64]$winreItem.Length
-    $requiredMB = [math]::Ceiling($winreBytes / 1MB) + 500
-    Write-Host "Verified Winre.wim at '$winrePath' ($([math]::Round($winreBytes / 1MB, 1)) MB)." -ForegroundColor Green
+    $winreBackup = Test-ValidWinreImage -Path $winrePath
+    $requiredMB = [math]::Ceiling($winreBackup.Bytes / 1MB) + 500
+    Write-Host "Verified readable Winre.wim (MSWIM, $([math]::Round($winreBackup.Bytes / 1MB, 1)) MB)." -ForegroundColor Green
+    Write-Host "SHA-256: $($winreBackup.Sha256)" -ForegroundColor Gray
     Write-Host "Required new recovery partition size: $requiredMB MB (Winre.wim + 500 MB headroom)." -ForegroundColor Green
 
-    # Step 6, 7, 8 - Present eligible recovery partitions, validate selection, and delete with confirmation
+    # Step 6, 7, 8 - Present eligible GPT Recovery partitions, validate selection, and delete with confirmation
     Write-Section "STEP 2: CLEAN UP UNUSED RECOVERY PARTITIONS"
-    $reInfo = Get-ReagentInfo
     while ($true) {
-        $classified = Get-ClassifiedPartitions -DiskNumber $disk.Number -SysDriveLetter $sysDrive -ReInfo $reInfo
-        $eligible = @($classified | Where-Object { -not $_.IsProtected -and ($_.IsRecovery -or $_.Role -eq 'Unmounted OEM / Basic') })
+        $reInfo = Get-ReagentInfo
+        $classified = Get-ClassifiedPartitions -DiskNumber $disk.Number -SysDriveLetter $sysDrive -OsPartNum $osPart.PartitionNumber -ReInfo $reInfo
+        $eligible = @($classified | Where-Object { $_.IsEligibleRecovery })
 
         if ($eligible.Count -eq 0) {
-            Write-Host "No eligible recovery or unmounted OEM partitions remain on Disk $($disk.Number)." -ForegroundColor Green
+            Write-Host "No eligible GPT recovery partitions remain on Disk $($disk.Number)." -ForegroundColor Green
             break
         }
 
         Write-Host ""
-        Write-Host "Eligible recovery / unmounted OEM partitions on Disk $($disk.Number):" -ForegroundColor Cyan
+        Write-Host "Eligible GPT recovery partitions on Disk $($disk.Number):" -ForegroundColor Cyan
         foreach ($e in $eligible) {
-            $note = if ($e.IsActiveWinRE) { "Configured for WinRE (now disabled/parked)" } else { "Not currently configured for WinRE" }
             $lbl = if ($e.Label) { " | Label: $($e.Label)" } else { "" }
-            Write-Host ("  Partition {0,-2} - {1} MB | {2}{3} | {4}" -f $e.PartitionNumber, $e.SizeMB, $e.Role, $lbl, $note)
+            Write-Host ("  Partition {0,-2} - {1} MB | {2}{3}" -f $e.PartitionNumber, $e.SizeMB, $e.Role, $lbl)
         }
         Write-Host ""
+        Write-Host "Note: Non-recovery and unmounted Basic Data partitions are blocked for safety." -ForegroundColor Gray
         Write-Host "Tip: Delete from highest partition number to lowest. Type 'done' to continue." -ForegroundColor Gray
-        $selection = (Read-Host "Select partition number to inspect and delete (or 'done')").Trim()
+        $selection = (Read-Host "Select recovery partition number to inspect and delete (or 'done')").Trim()
 
         if ($selection -eq '' -or $selection -match '^(?i)done$') {
             break
         }
 
-        # Step 7 - Strict validation of user selection
         if ($selection -notmatch '^[1-9][0-9]*$') {
             Write-Host "ERROR: Invalid input. Enter a positive integer partition number or 'done'." -ForegroundColor Red
             continue
@@ -288,21 +359,18 @@ try {
             Write-Host "ERROR: Partition $selNum does not exist on Disk $($disk.Number)." -ForegroundColor Red
             continue
         }
-        if ($target.IsProtected) {
-            Write-Host "BLOCKED: Partition $selNum ($($target.Role)) is protected and cannot be deleted." -ForegroundColor Red
-            continue
-        }
-        if (-not $target.IsRecovery -and $target.Role -ne 'Unmounted OEM / Basic') {
-            Write-Host "BLOCKED: Partition $selNum ($($target.Role)) is not an eligible recovery or unmounted OEM partition." -ForegroundColor Red
+        if ($target.IsProtected -or -not $target.IsEligibleRecovery) {
+            Write-Host "BLOCKED: Partition $selNum ($($target.Role)) is not an eligible GPT recovery partition." -ForegroundColor Red
             continue
         }
 
         Write-Host ""
         Write-Host "Inspecting Disk $($disk.Number), Partition $($target.PartitionNumber):" -ForegroundColor Yellow
         Write-Host "  Role                 : $($target.Role)"
-        Write-Host "  Size                 : $($target.SizeMB) MB"
+        Write-Host "  Size                 : $($target.SizeMB) MB ($($target.Size) bytes)"
         Write-Host "  GPT Type             : $($target.GptType)"
         Write-Host "  Hidden / NoDriveLet  : $($target.IsHidden) / $($target.NoDefaultDriveLetter)"
+        Write-Host "  System / Boot        : $($target.IsSystem) / $($target.IsBoot)"
         Write-Host "  Label                : $(if ($target.Label) { $target.Label } else { '(none)' })"
 
         if (-not (Confirm-YesNo "Permanently DELETE Disk $($disk.Number), Partition $($target.PartitionNumber)?")) {
@@ -310,15 +378,8 @@ try {
             continue
         }
 
-        # Re-check disk and partition immediately before deletion
-        $livePart = Get-Partition -DiskNumber $disk.Number -PartitionNumber $selNum -ErrorAction SilentlyContinue
-        if (-not $livePart) {
-            throw "Pre-deletion re-check failed: Partition $selNum no longer exists on Disk $($disk.Number)."
-        }
-        $liveGpt = if ($livePart.GptType) { $livePart.GptType.ToLowerInvariant() } else { "" }
-        if ($liveGpt -eq $GPT_EFI -or $liveGpt -eq $GPT_MSR -or $livePart.IsSystem -or $livePart.IsBoot -or $livePart.DriveLetter) {
-            throw "Pre-deletion re-check BLOCKED deletion of Partition $selNum due to protected attributes."
-        }
+        # Revalidate everything immediately before deletion
+        Assert-SafeToDelete -DiskNumber $disk.Number -PartNumber $selNum -SysDriveLetter $sysDrive -OsPartNum $osPart.PartitionNumber -ExpectedSize $target.Size
 
         Invoke-DiskPartScript @(
             "select disk $($disk.Number)",
@@ -370,8 +431,8 @@ try {
 
     $recPart = Get-Partition -DriveLetter 'R' -ErrorAction SilentlyContinue
     $recVol  = Get-Volume -DriveLetter 'R' -ErrorAction SilentlyContinue
-    if (-not $recPart -or -not $recVol -or $recPart.DiskNumber -ne $disk.Number -or $recVol.FileSystem -ne 'NTFS' -or $recPart.GptType.ToLowerInvariant() -ne $GPT_RECOVERY -or $recVol.SizeRemaining -lt $winreBytes) {
-        throw "Post-creation verification failed: R: is not a valid NTFS Recovery partition with sufficient space."
+    if (-not $recPart -or -not $recVol -or $recPart.DiskNumber -ne $disk.Number -or $recVol.FileSystem -ne 'NTFS' -or $recPart.GptType.ToLowerInvariant() -ne $GPT_RECOVERY -or $recVol.SizeRemaining -lt $winreBackup.Bytes -or ([math]::Round($recPart.Size / 1MB) -lt ($requiredMB - 5))) {
+        throw "Post-creation verification failed: R: is not a valid NTFS Recovery partition with sufficient size."
     }
     $script:NewPartCreated = $true
     $recPartNum = $recPart.PartitionNumber
@@ -387,11 +448,19 @@ try {
     }
 
     $destDir = "R:\Recovery\WindowsRE"
+    $destWinre = Join-Path $destDir "Winre.wim"
     New-Item -Path $destDir -ItemType Directory -Force | Out-Null
-    & xcopy.exe $winrePath "$destDir\" /H /Y | Out-Host
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "$destDir\Winre.wim")) {
+    & xcopy.exe $winreBackup.Path "$destDir\" /H /Y | Out-Host
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $destWinre)) {
         throw "Failed to copy Winre.wim to $destDir."
     }
+
+    # Verify copied Winre.wim matches original SHA-256 hash
+    $copiedBackup = Test-ValidWinreImage -Path $destWinre
+    if ($copiedBackup.Sha256 -ne $winreBackup.Sha256) {
+        throw "Integrity check failed: Copied Winre.wim SHA-256 ($($copiedBackup.Sha256)) does not match original ($($winreBackup.Sha256))."
+    }
+    Write-Host "Verified copied Winre.wim integrity (SHA-256 match)." -ForegroundColor Green
 
     # Register recovery image
     $winTarget = Join-Path $env:SystemDrive "Windows"
@@ -451,7 +520,7 @@ try {
     }
 
     Write-Host "Final partition layout on Disk $($disk.Number):" -ForegroundColor Cyan
-    foreach ($c in (Get-ClassifiedPartitions -DiskNumber $disk.Number -SysDriveLetter $sysDrive -ReInfo $finalRe)) {
+    foreach ($c in (Get-ClassifiedPartitions -DiskNumber $disk.Number -SysDriveLetter $sysDrive -OsPartNum $osPart.PartitionNumber -ReInfo $finalRe)) {
         Write-Host ("  Partition {0,-2} - {1} ({2} MB)" -f $c.PartitionNumber, $c.Role, $c.SizeMB)
     }
 

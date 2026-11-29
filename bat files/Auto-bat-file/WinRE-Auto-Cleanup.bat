@@ -58,9 +58,13 @@ function Invoke-DiskPartScript([string[]]$Lines) {
         [System.IO.File]::WriteAllLines($tmp, $Lines, [System.Text.Encoding]::ASCII)
         $out = & diskpart.exe /s $tmp 2>&1
         $rc = $LASTEXITCODE
+        $text = ($out | Out-String)
         $out | ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
         if ($rc -ne 0) {
             throw "DiskPart exited with code $rc."
+        }
+        if ($text -match '(?i)(DiskPart has encountered an error|Virtual Disk Service error|There is no |is not valid|is not allowed|cannot |failed)') {
+            throw "DiskPart output reported an error even though exit code was 0."
         }
     } finally {
         if (Test-Path $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
@@ -94,7 +98,33 @@ function Get-ReagentInfo {
     }
 }
 
-function Get-ClassifiedPartitions([int]$DiskNumber, [string]$SysDriveLetter, [PSCustomObject]$ReInfo) {
+function Test-ValidWinreImage([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) {
+        throw "WinRE backup verification failed: '$Path' not found."
+    }
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.Length -lt 1024) {
+        throw "WinRE backup verification failed: '$Path' is unexpectedly small ($($item.Length) bytes)."
+    }
+    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    try {
+        $header = New-Object byte[] 5
+        $read = $fs.Read($header, 0, 5)
+        if ($read -lt 5 -or [System.Text.Encoding]::ASCII.GetString($header) -ne 'MSWIM') {
+            throw "WinRE backup verification failed: '$Path' is not a valid readable WIM image."
+        }
+    } finally {
+        $fs.Dispose()
+    }
+    $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    return [PSCustomObject]@{
+        Path   = $Path
+        Bytes  = [int64]$item.Length
+        Sha256 = $hash
+    }
+}
+
+function Get-ClassifiedPartitions([int]$DiskNumber, [string]$SysDriveLetter, [int]$OsPartNum, [PSCustomObject]$ReInfo) {
     $parts = Get-Partition -DiskNumber $DiskNumber | Sort-Object PartitionNumber
     $result = @()
     foreach ($p in $parts) {
@@ -105,19 +135,19 @@ function Get-ClassifiedPartitions([int]$DiskNumber, [string]$SysDriveLetter, [PS
         $gpt    = if ($p.GptType) { $p.GptType.ToLowerInvariant() } else { "" }
 
         $isActiveWinRE = ($ReInfo.DiskNumber -eq $DiskNumber -and $ReInfo.PartNumber -eq $p.PartitionNumber)
-        $isOsPart = ($p.DriveLetter -and ($p.DriveLetter.ToString().ToUpperInvariant() -eq $SysDriveLetter.ToUpperInvariant()))
+        $isOsPart = ($p.PartitionNumber -eq $OsPartNum) -or ($p.DriveLetter -and ($p.DriveLetter.ToString().ToUpperInvariant() -eq $SysDriveLetter.ToUpperInvariant()))
 
-        $role = "Other"
+        $role = "Unknown / Unclassified"
         if ($gpt -eq $GPT_EFI -or $p.Type -eq 'System' -or $p.IsSystem) {
             $role = "EFI System"
         } elseif ($gpt -eq $GPT_MSR -or $p.Type -eq 'Reserved') {
             $role = "Microsoft Reserved"
         } elseif ($isOsPart -or $p.IsBoot) {
-            $role = "Windows ($letter)"
-        } elseif ($gpt -eq $GPT_RECOVERY -or $p.Type -eq 'Recovery') {
-            $role = if ($isActiveWinRE) { "Recovery [ACTIVE WinRE]" } else { "Recovery" }
+            $role = "Windows OS ($letter)"
+        } elseif ($gpt -eq $GPT_RECOVERY) {
+            $role = if ($isActiveWinRE) { "Recovery [ACTIVE WinRE]" } else { "Recovery [Not configured for WinRE]" }
         } elseif ($gpt -eq $GPT_BASIC) {
-            $role = if ($letter) { "Basic Data ($letter)" } else { "Unmounted OEM / Basic" }
+            $role = if ($letter) { "Basic Data ($letter)" } else { "Unmounted Basic Data" }
         }
 
         $result += [PSCustomObject]@{
@@ -151,8 +181,8 @@ function Restore-WinreOnFailure {
 try {
     Write-Section "WINDOWS RECOVERY CLEANUP - AUTOMATIC MODE"
     Write-Host "Automatic mode verifies all preconditions, then rebuilds WinRE in"
-    Write-Host "contiguous unallocated space. It does NOT delete existing OEM partitions."
-    Write-Host "(Use WinRE-Cleanup-Guided.bat if you need interactive partition deletion.)"
+    Write-Host "contiguous unallocated space. It does NOT delete existing partitions."
+    Write-Host "(Use WinRE-Cleanup-Guided.bat for interactive recovery partition cleanup.)"
 
     # Step 2 - Detect the Windows installation disk
     $sysDrive = $env:SystemDrive.TrimEnd(':')
@@ -167,7 +197,6 @@ try {
     Write-Host ("Partition Style : {0}" -f $disk.PartitionStyle)
     Write-Host ("Windows Drive   : {0} (Partition {1})" -f $env:SystemDrive, $osPart.PartitionNumber)
 
-    # Precondition checks
     if ($disk.PartitionStyle -ne 'GPT') {
         throw "Precondition failed: GPT disk required. Detected: $($disk.PartitionStyle)."
     }
@@ -181,7 +210,7 @@ try {
 
     # Step 4 & 5 - Discover partitions & active WinRE
     $reInfo = Get-ReagentInfo
-    $classified = Get-ClassifiedPartitions -DiskNumber $disk.Number -SysDriveLetter $sysDrive -ReInfo $reInfo
+    $classified = Get-ClassifiedPartitions -DiskNumber $disk.Number -SysDriveLetter $sysDrive -OsPartNum $osPart.PartitionNumber -ReInfo $reInfo
 
     Write-Section "PARTITIONS FOUND (DISK $($disk.Number))"
     foreach ($c in $classified) {
@@ -197,7 +226,7 @@ try {
     Write-Host "[1] Important files are backed up."
     Write-Host "[2] Windows Recovery USB is available."
     Write-Host "[3] BitLocker recovery key is saved (or BitLocker is suspended)."
-    Write-Host "[4] Unused OEM partitions were removed and unallocated space is ready."
+    Write-Host "[4] Unused recovery/OEM partitions were removed and unallocated space is ready."
     Write-Host "[5] EFI, MSR, and $($env:SystemDrive) are intact."
     Write-Host ""
 
@@ -210,7 +239,7 @@ try {
         exit 0
     }
 
-    # Strict Requirement 1: Disable WinRE and verify Winre.wim backup
+    # Strict Requirement 1: Disable WinRE and verify readable MSWIM + SHA-256
     Write-Host ""
     Write-Host "[1/6] Checking and disabling WinRE..." -ForegroundColor Cyan
     if ($reInfo.IsEnabled) {
@@ -231,16 +260,10 @@ try {
     }
 
     $winrePath = Join-Path $env:SystemRoot "System32\Recovery\Winre.wim"
-    if (-not (Test-Path -LiteralPath $winrePath)) {
-        throw "WinRE backup verification failed: '$winrePath' not found."
-    }
-    $winreItem = Get-Item -LiteralPath $winrePath -Force
-    if ($winreItem.Length -le 0) {
-        throw "WinRE backup verification failed: '$winrePath' is empty."
-    }
-    $winreBytes = [int64]$winreItem.Length
-    $requiredMB = [math]::Ceiling($winreBytes / 1MB) + 500
-    Write-Host "Verified Winre.wim ($([math]::Round($winreBytes / 1MB, 1)) MB). Required partition size: $requiredMB MB." -ForegroundColor Green
+    $winreBackup = Test-ValidWinreImage -Path $winrePath
+    $requiredMB = [math]::Ceiling($winreBackup.Bytes / 1MB) + 500
+    Write-Host "Verified readable Winre.wim (MSWIM, $([math]::Round($winreBackup.Bytes / 1MB, 1)) MB). Required size: $requiredMB MB." -ForegroundColor Green
+    Write-Host "SHA-256: $($winreBackup.Sha256)" -ForegroundColor Gray
 
     # Precondition: verify contiguous unallocated space
     $diskRefresh = Get-Disk -Number $disk.Number -ErrorAction Stop
@@ -263,8 +286,8 @@ try {
 
     $recPart = Get-Partition -DriveLetter 'R' -ErrorAction SilentlyContinue
     $recVol  = Get-Volume -DriveLetter 'R' -ErrorAction SilentlyContinue
-    if (-not $recPart -or -not $recVol -or $recPart.DiskNumber -ne $disk.Number -or $recVol.FileSystem -ne 'NTFS' -or $recPart.GptType.ToLowerInvariant() -ne $GPT_RECOVERY -or $recVol.SizeRemaining -lt $winreBytes) {
-        throw "Post-creation verification failed: R: is not a valid NTFS Recovery partition."
+    if (-not $recPart -or -not $recVol -or $recPart.DiskNumber -ne $disk.Number -or $recVol.FileSystem -ne 'NTFS' -or $recPart.GptType.ToLowerInvariant() -ne $GPT_RECOVERY -or $recVol.SizeRemaining -lt $winreBackup.Bytes -or ([math]::Round($recPart.Size / 1MB) -lt ($requiredMB - 5))) {
+        throw "Post-creation verification failed: R: is not a valid NTFS Recovery partition with sufficient size."
     }
     $script:NewPartCreated = $true
     $recPartNum = $recPart.PartitionNumber
@@ -281,11 +304,18 @@ try {
     }
 
     $destDir = "R:\Recovery\WindowsRE"
+    $destWinre = Join-Path $destDir "Winre.wim"
     New-Item -Path $destDir -ItemType Directory -Force | Out-Null
-    & xcopy.exe $winrePath "$destDir\" /H /Y | Out-Host
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "$destDir\Winre.wim")) {
+    & xcopy.exe $winreBackup.Path "$destDir\" /H /Y | Out-Host
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $destWinre)) {
         throw "Failed to copy Winre.wim to $destDir."
     }
+
+    $copiedBackup = Test-ValidWinreImage -Path $destWinre
+    if ($copiedBackup.Sha256 -ne $winreBackup.Sha256) {
+        throw "Integrity check failed: Copied Winre.wim SHA-256 ($($copiedBackup.Sha256)) does not match original ($($winreBackup.Sha256))."
+    }
+    Write-Host "Verified copied Winre.wim integrity (SHA-256 match)." -ForegroundColor Green
 
     # Register recovery image
     Write-Host ""

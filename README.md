@@ -106,73 +106,71 @@ Open **PowerShell as Administrator** (`Win + X` → Terminal (Admin) or Windows 
 
 ### Phase 1 — Check your layout and park WinRE
 
-**1. Find out which partition Windows is actively using for recovery:**
+**1. Find your Windows disk number and active WinRE partition:**
 
 ```powershell
+# Identify the disk hosting your Windows OS drive (never assume Disk 0)
+Get-Partition -DriveLetter $env:SystemDrive.TrimEnd(':') | Select-Object DiskNumber, PartitionNumber, DriveLetter
+
+# Check which disk and partition WinRE currently uses
 reagentc /info
 ```
 
-Look at the `Windows RE location` line — it'll say something like `...partition4\Recovery\WindowsRE`. That's the partition you need to leave alone (for now). Also check that `Recovery image location` and `Custom image location` are blank, which means Windows isn't relying on any vendor partition.
+Look at `Windows RE location` — it will say something like `...\harddisk<D>\partition<P>\Recovery\WindowsRE`. Note both the **disk number** and **partition number**. Also check that `Recovery image location` and `Custom image location` are blank, which means Windows isn't relying on any vendor partition.
 
-**2. See your full partition layout:**
+**2. Inspect your full partition layout:**
 
-```cmd
-diskpart
-list disk
-select disk 0
-list partition
+```powershell
+# Replace <D> with your Windows DiskNumber from Step 1
+Get-Partition -DiskNumber <D> | Sort-Object PartitionNumber | Format-Table PartitionNumber, Type, @{N='SizeMB';E={[math]::Round($_.Size/1MB)}}, DriveLetter, GptType -AutoSize
 ```
 
-Confirm Disk 0 has an asterisk (`*`) under the **Gpt** column — that confirms it's a GPT disk. Write down the partition numbers you see. If you want to double-check a suspicious partition before deleting it, run `select partition <N>` and then `detail partition` to see its label.
-
-Type `exit` when you're done.
+Confirm your disk uses **GPT** (`(Get-Disk -Number <D>).PartitionStyle`), and verify each recovery partition's `GptType` (`{de94bba4-06d1-4d40-a16a-bfd50179d6ac}`). Never touch EFI (`{c12a7328-...}`), MSR (`{e3c9e316-...}`), or unmounted Basic Data partitions unless you are 100% certain what they contain.
 
 ![Example Disk Management layout before cleanup](images/01-before-disk-management.png)
 
-**3. Disable WinRE — this moves Winre.wim safely onto C: so you can delete the partition it was living on:**
+**3. Disable WinRE — this parks `Winre.wim` safely on your Windows drive:**
 
 ```powershell
 reagentc /disable
 ```
 
-You should see `REAGENTC.EXE: Operation Successful.`
+Confirm `reagentc /info` now shows `Disabled`.
 
-**4. Find out how big Winre.wim actually is:**
+**4. Find out how big `Winre.wim` actually is:**
 
 ```powershell
-dir -Force C:\Windows\System32\Recovery
+dir -Force "$env:SystemRoot\System32\Recovery"
 ```
 
-Take the file size in bytes, divide by 1,048,576 to get MB, add 500 MB of breathing room, and round up. Write that number down — you'll use it when creating the new recovery partition. Skipping this is the most common reason people hit Error b7 on their first attempt.
+Take the file size in bytes, divide by `1,048,576` to get MB, add **500 MB** of breathing room, and round up. Write that number down — you'll use it when creating the new recovery partition. Skipping this is the most common reason people hit Error b7 on their first attempt.
 
 ---
 
-### Phase 2 — Delete old partitions and expand C:
+### Phase 2 — Delete old partitions and expand your Windows drive
 
-**1. Delete the unnecessary recovery partitions — go from highest number to lowest** so the numbers don't shift as you delete:
+**1. Delete only confirmed-unused GPT recovery partitions — go from highest partition number to lowest** so the numbers don't shift as you delete. Replace `<D>` with your Windows disk number and `<P_HIGH>`, `<P_LOW>` with your own verified recovery partition numbers:
 
 ```cmd
 diskpart
-select disk 0
-select partition 6
+select disk <D>
+select partition <P_HIGH>
 delete partition override
-select partition 5
-delete partition override
-select partition 4
+select partition <P_LOW>
 delete partition override
 list partition
 exit
 ```
 
-Replace those partition numbers with yours — and triple-check you're not selecting EFI, MSR, or C:. After `list partition`, only System, Reserved, and Primary should remain.
+Triple-check you are **not** selecting EFI, MSR, your Windows OS partition, or an unmounted Basic Data partition. After `list partition`, only System (EFI), Reserved (MSR), and Primary (OS) should remain.
 
-**2. Extend C: in Disk Management:**
+**2. Extend your Windows partition in Disk Management:**
 
-Press F5 to refresh. You'll see a black Unallocated bar appear next to C:. Right-click C: → **Extend Volume** → Next. Take the maximum available space shown and subtract the number you calculated in Phase 1, Step 4. Enter that result, click Next, then Finish.
+Press F5 to refresh. You'll see a black Unallocated bar appear next to your Windows partition. Right-click your Windows partition → **Extend Volume** → Next. Take the maximum available space shown and subtract the number you calculated in Phase 1, Step 4. Enter that result, click Next, then Finish.
 
 ![Extend Volume Wizard](images/02-extend-volume-wizard.png)
 
-You should now have a bigger C: with a chunk of Unallocated space waiting at the right end of the disk.
+You should now have a bigger OS partition with a chunk of Unallocated space waiting at the right end of the disk.
 
 ![After extending C:](images/03-after-extend-unallocated.png)
 
@@ -182,46 +180,44 @@ You should now have a bigger C: with a chunk of Unallocated space waiting at the
 
 This is the part where most guides fall short. Don't just leave the space unallocated and hope Windows finds it — set it up properly.
 
-**1. Create and format the new recovery partition, give it drive letter R: temporarily:**
+**1. Create and format the new recovery partition, and give it drive letter `R:` temporarily** (replace `<D>` with your Windows disk number):
 
 ```cmd
 diskpart
-select disk 0
+select disk <D>
 create partition primary
-format quick fs=ntfs label="Recovery"
+format quick fs=ntfs label="Windows RE tools"
 assign letter=R
 list partition
 exit
 ```
 
-Note the new partition number (usually 4).
+Note the new partition number (`<NEW_PART>`).
 
-**2. Clear any stale config, copy Winre.wim, and register the new partition:**
+**2. Clear any stale config, copy `Winre.wim`, and register the new partition:**
 
 ```powershell
-Remove-Item -Force -ErrorAction SilentlyContinue C:\Windows\System32\Recovery\ReAgent.xml
+Remove-Item -Force -ErrorAction SilentlyContinue "$env:SystemRoot\System32\Recovery\ReAgent.xml"
 mkdir R:\Recovery\WindowsRE
-xcopy /h C:\Windows\System32\Recovery\Winre.wim R:\Recovery\WindowsRE\
-reagentc /setreimage /path R:\Recovery\WindowsRE /target C:\Windows
+xcopy /h "$env:SystemRoot\System32\Recovery\Winre.wim" R:\Recovery\WindowsRE\
+reagentc /setreimage /path R:\Recovery\WindowsRE /target "$env:SystemDrive\Windows"
 ```
 
-`xcopy` should say `1 File(s) copied`. The `reagentc` output should show the path pointing to your new partition number, not to C:.
+`xcopy` should say `1 File(s) copied`. The `reagentc` output should show the path pointing to your new partition number, not to your Windows OS drive.
 
 **3. Remove the drive letter and lock the partition as a protected GPT recovery partition:**
 
-Do this *before* enabling WinRE. If R: is still assigned when you run `reagentc /enable`, Windows binds to the letter instead of the physical partition and WinRE will disappear after the next reboot.
+Do this *before* enabling WinRE. If `R:` is still assigned when you run `reagentc /enable`, Windows binds to the letter instead of the physical partition and WinRE will disappear after the next reboot. Replace `<D>` and `<NEW_PART>` with your own disk and partition numbers:
 
 ```cmd
 diskpart
-select disk 0
-select partition 4
+select disk <D>
+select partition <NEW_PART>
 remove letter=R
 set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac
 gpt attributes=0x8000000000000001
 exit
 ```
-
-Replace `4` with your actual partition number if it's different.
 
 ---
 
@@ -245,16 +241,16 @@ Windows RE location:       \\?\GLOBALROOT\device\harddisk0\partition4\Recovery\W
 Boot Configuration Data (BCD) identifier: 9150a874-d6ad-11f0-a008-3ce9f7d13a53
 ```
 
-**2. Check whether Windows already cleaned up the temporary Winre.wim on C::**
+**2. Check whether Windows already cleaned up the temporary Winre.wim on your Windows drive:**
 
 ```powershell
-dir -Force C:\Windows\System32\Recovery
+dir -Force "$env:SystemRoot\System32\Recovery"
 ```
 
 Normally `reagentc /enable` removes it automatically. If it's still there, run:
 
 ```powershell
-Remove-Item -Force C:\Windows\System32\Recovery\Winre.wim
+Remove-Item -Force "$env:SystemRoot\System32\Recovery\Winre.wim"
 ```
 
 **3. Press F5 in Disk Management.** You should see three clean sections: EFI → expanded C: → Healthy (Recovery Partition). That's it — you're done.
@@ -269,9 +265,9 @@ Remove-Item -Force C:\Windows\System32\Recovery\Winre.wim
 
 Error b7 (`ERROR_ALREADY_EXISTS`) is Windows being unhelpful about what's actually wrong. It usually means one of three things:
 
-- **The partition is too small.** Run `dir -Force C:\Windows\System32\Recovery` and compare Winre.wim's size against your new partition. If there isn't at least ~500 MB of headroom above the file size, delete the partition, give C: a bit less space, and redo Phase 3.
+- **The partition is too small.** Run `dir -Force "$env:SystemRoot\System32\Recovery"` and compare `Winre.wim`'s size against your new partition. If there isn't at least ~500 MB of headroom above the file size, delete the partition, give your OS drive a bit less space, and redo Phase 3.
 - **The space isn't formatted yet.** Unallocated space isn't a partition — Windows can't use it. Go back to Phase 3 Step 1.
-- **A stale ReAgent.xml is confusing things.** Delete it with `Remove-Item -Force C:\Windows\System32\Recovery\ReAgent.xml` and redo Phase 3 Step 2 so `/setreimage` points to the recovery partition, not C:.
+- **A stale ReAgent.xml is confusing things.** Delete it with `Remove-Item -Force "$env:SystemRoot\System32\Recovery\ReAgent.xml"` and redo Phase 3 Step 2 so `/setreimage` points to the recovery partition, not your Windows drive.
 
 ---
 
@@ -299,7 +295,7 @@ To prevent this next time, run `manage-bde -protectors -disable C:` before Phase
 
 ### Winre.wim is missing after I ran reagentc /disable
 
-This can happen on stripped-down installs or after certain Windows updates. Mount the Windows ISO from Microsoft, open `sources\install.wim` with 7-Zip, navigate to `1\Windows\System32\Recovery\`, and extract `Winre.wim` to `C:\Windows\System32\Recovery\`. Then continue from Phase 3.
+This can happen on stripped-down installs or after certain Windows updates. Mount the Windows ISO from Microsoft, open `sources\install.wim` with 7-Zip, navigate to `1\Windows\System32\Recovery\`, and extract `Winre.wim` to `%SystemRoot%\System32\Recovery\`. Then continue from Phase 3.
 
 ---
 
@@ -313,10 +309,10 @@ Almost always means the drive letter R: was still assigned when `reagentc /enabl
 
 Your files are safe — but **do not restart yet**. Without EFI, Windows won't boot.
 
-Recreate it immediately:
+Recreate it immediately (replace `<D>` with your Windows disk number):
 
 ```cmd
-select disk 0
+select disk <D>
 create partition efi size=260
 format quick fs=fat32 label="System"
 assign letter=S
@@ -326,7 +322,7 @@ exit
 Then rebuild the boot files:
 
 ```powershell
-bcdboot C:\Windows /s S: /f UEFI
+bcdboot "$env:SystemRoot" /s S: /f UEFI
 ```
 
 Then remove the temporary S: drive letter in DiskPart (`select volume S` → `remove letter=S` → `exit`).
