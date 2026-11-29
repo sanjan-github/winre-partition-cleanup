@@ -68,7 +68,7 @@ Not all recovery partitions are equal. Here's the quick breakdown:
 **The two-step verification before you delete anything:**
 
 1. Run `reagentc /info` — Windows will tell you the exact disk and partition number it's currently using for recovery. Other partitions on the drive are **not** automatically disposable — they may contain OEM factory reset images, vendor diagnostic tools, or user data, so always inspect them before deleting anything.
-2. Inside DiskPart, run `select partition <N>` then `detail partition` on any partition you're unsure about. Vendor partitions usually have labels like `Image` or `RECOVERY` that make it obvious what they were for.
+2. Inspect any unfamiliar partition in DiskPart (`select disk <D>` → `select partition <P>` → `detail partition`) or Disk Management before deciding whether it is safe to remove. Unmounted Basic Data partitions (`{ebd0a0a2-...}`) may contain user data, dual-boot systems, or encrypted volumes — never delete a partition unless you have positively verified its contents and purpose.
 
 ---
 
@@ -307,27 +307,12 @@ Almost always means the drive letter R: was still assigned when `reagentc /enabl
 
 ### I accidentally deleted the EFI System Partition
 
-Your files are safe — but **do not restart yet**. Without EFI, Windows won't boot.
+Your files on the Windows partition are still there, **but do not restart yet** — without the EFI System Partition, Windows cannot boot.
 
-Recreate it immediately (replace `<D>` with your Windows disk number):
-
-```cmd
-select disk <D>
-create partition efi size=260
-format quick fs=fat32 label="System"
-assign letter=S
-exit
-```
-
-Then rebuild the boot files:
-
-```powershell
-bcdboot "$env:SystemRoot" /s S: /f UEFI
-```
-
-Then remove the temporary S: drive letter in DiskPart (`select volume S` → `remove letter=S` → `exit`).
-
-If you already rebooted and got "No bootable device," boot from your Windows Recovery USB, open Command Prompt under Advanced Options, and run the same steps.
+Recovering an accidentally deleted EFI partition is not a one-size-fits-all operation because boot layouts vary across UEFI systems. If this happens:
+1. **Do not reboot.** If you already rebooted, boot from the **Windows Recovery USB** you created before starting and open **Troubleshoot → Advanced options → Command Prompt**.
+2. Create a new FAT32 EFI System Partition (`id=c12a7328-f81f-11d2-ba4b-00a0c93ec93b`) in free space at the start of the OS disk, assign a temporary letter (e.g., `S:`), rebuild the UEFI boot store with `bcdboot "$env:SystemRoot" /s S: /f UEFI`, and remove the temporary letter.
+3. Verify the boot entries with `bcdedit /enum` before restarting. If you are unsure about your disk's EFI layout, back up your files from the Recovery Command Prompt first.
 
 ---
 
@@ -379,12 +364,12 @@ Invoke-WebRequest `
 Write-Host "Both scripts saved to your Desktop." -ForegroundColor Green
 ```
 
-| | Auto | Guided |
-|:--|:--|:--|
-| **Best for** | Most people who just want it fixed | People who want to follow along or learn |
-| **How it works** | Shows you info, asks two Y/N prompts, runs everything | Pauses between stages for you to review |
-| **Prerequisite** | Unallocated space already prepared | Can handle partition cleanup interactively |
-| **Time** | ~2 minutes of attention | ~5–10 minutes |
+| | Manual Guide | Guided Script (`WinRE-Cleanup-Guided.bat`) | Automatic Script (`WinRE-Auto-Cleanup.bat`) |
+|:--|:--|:--|:--|
+| **Best for** | Learning every command yourself | Most users cleaning up old recovery partitions | Users who already freed trailing unallocated space |
+| **How it works** | You run PowerShell & DiskPart commands manually | Auto-detects OS disk & active WinRE, guides inspection & deletion, pauses for Disk Management, then rebuilds WinRE | Auto-detects OS disk & active WinRE, checks trailing free space, and rebuilds WinRE without deleting partitions |
+| **Prerequisite** | Recovery USB + BitLocker key | Recovery USB + BitLocker key | Recovery USB + BitLocker key + trailing unallocated space already prepared |
+| **Safety guards** | Manual verification | Blocks EFI/MSR/OS/Basic Data/unknown partitions; requires manual inspection for non-WinRE recovery partitions; DISM + SHA-256 check | Stops immediately if trailing free space after OS is missing or any precondition fails; DISM + SHA-256 check |
 
 ---
 

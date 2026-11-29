@@ -58,7 +58,6 @@ function Invoke-DiskPartScript([string[]]$Lines) {
         [System.IO.File]::WriteAllLines($tmp, $Lines, [System.Text.Encoding]::ASCII)
         $out = & diskpart.exe /s $tmp 2>&1
         $rc = $LASTEXITCODE
-        $text = ($out | Out-String)
         $out | ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
         if ($rc -ne 0) {
             $errLines = ($out | Where-Object { $_ -match '(?i)(error|failed|not valid|not allowed|cannot|denied|There is no)' }) -join ' | '
@@ -78,8 +77,16 @@ function Get-ReagentInfo {
     $lines = & reagentc.exe /info 2>&1
     $rc = $LASTEXITCODE
     $text = ($lines | Out-String)
-    $enabled = $text -match 'Windows RE status:\s*Enabled'
+    if ($rc -ne 0) {
+        throw "reagentc /info failed with exit code $rc. Output: $($text.Trim())"
+    }
+
+    $enabled  = $text -match 'Windows RE status:\s*Enabled'
     $disabled = $text -match 'Windows RE status:\s*Disabled'
+    if ($enabled -eq $disabled) {
+        throw "Unable to determine a valid WinRE status from 'reagentc /info' (only English Windows display output is supported). Output: $($text.Trim())"
+    }
+
     $diskNum = $null
     $partNum = $null
     $loc = $null
@@ -90,6 +97,17 @@ function Get-ReagentInfo {
             $partNum = [int]$Matches[2]
         }
     }
+
+    if ($enabled -and ($null -eq $diskNum -or $null -eq $partNum)) {
+        throw "WinRE is enabled, but its physical disk/partition location could not be identified from: $loc"
+    }
+    if ($enabled) {
+        $activePart = Get-Partition -DiskNumber $diskNum -PartitionNumber $partNum -ErrorAction SilentlyContinue
+        if (-not $activePart) {
+            throw "WinRE reports Disk $diskNum Partition $partNum, but that partition does not exist."
+        }
+    }
+
     return [PSCustomObject]@{
         ExitCode   = $rc
         RawText    = $text
@@ -121,7 +139,6 @@ function Test-ValidWinreImage([string]$Path) {
     }
     $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
 
-    # Structural WIM validation via DISM
     $dismOut = & dism.exe /Get-WimInfo /WimFile:"$Path" 2>&1
     $dismRc = $LASTEXITCODE
     $dismText = ($dismOut | Out-String)
@@ -133,6 +150,37 @@ function Test-ValidWinreImage([string]$Path) {
         Path   = $Path
         Bytes  = [int64]$item.Length
         Sha256 = $hash
+    }
+}
+
+function Get-NonGuidAccessPaths([Microsoft.Management.Infrastructure.CimInstance]$Partition) {
+    $bad = @()
+    if ($Partition.AccessPaths) {
+        foreach ($ap in $Partition.AccessPaths) {
+            if ($ap -and ($ap -notmatch '^\\\\\?\\Volume\{[0-9a-fA-F-]+\}\\?$')) {
+                $bad += $ap
+            }
+        }
+    }
+    return $bad
+}
+
+function Get-TrailingUnallocatedExtent([int]$DiskNumber, [int]$OsPartNum) {
+    $diskObj = Get-Disk -Number $DiskNumber -ErrorAction Stop
+    $parts = @(Get-Partition -DiskNumber $DiskNumber | Sort-Object Offset)
+    if ($parts.Count -eq 0) {
+        return [PSCustomObject]@{ Offset = 0; SizeMB = 0; IsAfterOS = $false; LastPartNum = $null }
+    }
+    $lastPart = $parts[-1]
+    $tailOffset = [int64]$lastPart.Offset + [int64]$lastPart.Size
+    $tailBytes = [int64]$diskObj.Size - $tailOffset
+    if ($tailBytes -lt 0) { $tailBytes = 0 }
+    return [PSCustomObject]@{
+        Offset      = $tailOffset
+        SizeBytes   = $tailBytes
+        SizeMB      = [math]::Floor($tailBytes / 1MB)
+        IsAfterOS   = ($lastPart.PartitionNumber -eq $OsPartNum)
+        LastPartNum = $lastPart.PartitionNumber
     }
 }
 
@@ -178,22 +226,37 @@ function Restore-WinreOnFailure {
         Write-Host ""
         Write-Host "Attempting fail-safe restoration of WinRE ('reagentc /enable')..." -ForegroundColor Yellow
         & reagentc.exe /enable | Out-Host
-        if ($LASTEXITCODE -eq 0) {
-            Write-Host "WinRE was restored to its previous Enabled state." -ForegroundColor Green
-        } else {
-            Write-Host "WARNING: Automatic WinRE restore failed. Run 'reagentc /info' to inspect." -ForegroundColor Red
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "WARNING: reagentc /enable failed with exit code $LASTEXITCODE." -ForegroundColor Red
+            return
+        }
+        try {
+            $verifyRe = Get-ReagentInfo
+            if ($verifyRe.IsEnabled -and $null -ne $verifyRe.DiskNumber -and $null -ne $verifyRe.PartNumber) {
+                $restoredPart = Get-Partition -DiskNumber $verifyRe.DiskNumber -PartitionNumber $verifyRe.PartNumber -ErrorAction SilentlyContinue
+                if ($restoredPart) {
+                    Write-Host "Verified: WinRE restored to Enabled on Disk $($verifyRe.DiskNumber) Partition $($verifyRe.PartNumber)." -ForegroundColor Green
+                    return
+                }
+            }
+            Write-Host "WARNING: WinRE restoration verification failed. Current state:`n$($verifyRe.RawText)" -ForegroundColor Red
+        } catch {
+            Write-Host "WARNING: Could not verify restored WinRE state: $($_.Exception.Message)" -ForegroundColor Red
         }
     } elseif ($script:WinreDisabledByUs) {
         Write-Host ""
-        Write-Host "WARNING: A new partition was created before failure." -ForegroundColor Red
-        Write-Host "Inspect Disk Management and 'reagentc /info' before re-enabling WinRE." -ForegroundColor Yellow
+        Write-Host "==================================================" -ForegroundColor Red
+        Write-Host "  CRITICAL RECOVERY NOTICE" -ForegroundColor Red
+        Write-Host "==================================================" -ForegroundColor Red
+        Write-Host "WinRE is currently DISABLED and a new partition was already created." -ForegroundColor Red
+        Write-Host "Inspect Disk Management and run 'reagentc /info' before re-enabling WinRE." -ForegroundColor Yellow
     }
 }
 
 try {
     Write-Section "WINDOWS RECOVERY CLEANUP - AUTOMATIC MODE"
-    Write-Host "Automatic mode verifies all preconditions, then rebuilds WinRE in"
-    Write-Host "contiguous unallocated space. It does NOT delete existing partitions."
+    Write-Host "Automatic mode verifies all preconditions (including trailing unallocated"
+    Write-Host "space location), then rebuilds WinRE. It does NOT delete existing partitions."
     Write-Host "(Use WinRE-Cleanup-Guided.bat for interactive recovery partition cleanup.)"
 
     # Step 2 - Detect the Windows installation disk
@@ -231,14 +294,14 @@ try {
     }
 
     Write-Host ""
-    Write-Host "WinRE Status   : $(if ($reInfo.IsEnabled) { 'Enabled' } elseif ($reInfo.IsDisabled) { 'Disabled' } else { 'Unknown' })"
+    Write-Host "WinRE Status   : $(if ($reInfo.IsEnabled) { 'Enabled' } else { 'Disabled' })"
     Write-Host "WinRE Location : $(if ($reInfo.Location) { $reInfo.Location } else { '(none)' })"
 
     Write-Section "REQUIRED SAFETY CHECKS"
     Write-Host "[1] Important files are backed up."
     Write-Host "[2] Windows Recovery USB is available."
     Write-Host "[3] BitLocker recovery key is saved (or BitLocker is suspended)."
-    Write-Host "[4] Unused recovery/OEM partitions were removed and unallocated space is ready."
+    Write-Host "[4] Unused recovery partitions were removed and trailing unallocated space is ready after $($env:SystemDrive)."
     Write-Host "[5] EFI, MSR, and $($env:SystemDrive) are intact."
     Write-Host ""
 
@@ -251,7 +314,7 @@ try {
         exit 0
     }
 
-    # Strict Requirement 1: Disable WinRE and verify readable MSWIM + SHA-256
+    # Strict Requirement 1: Disable WinRE and verify readable DISM + MSWIM + SHA-256
     Write-Host ""
     Write-Host "[1/6] Checking and disabling WinRE..." -ForegroundColor Cyan
     if ($reInfo.IsEnabled) {
@@ -265,24 +328,24 @@ try {
             throw "Verification failed: WinRE does not report as Disabled after running reagentc /disable."
         }
         $script:WinreDisabledByUs = $true
-    } elseif ($reInfo.IsDisabled) {
-        Write-Host "WinRE is already disabled." -ForegroundColor Yellow
     } else {
-        throw "Unable to determine WinRE status from 'reagentc /info'."
+        Write-Host "WinRE is already disabled." -ForegroundColor Yellow
     }
 
     $winrePath = Join-Path $env:SystemRoot "System32\Recovery\Winre.wim"
     $winreBackup = Test-ValidWinreImage -Path $winrePath
     $requiredMB = [math]::Ceiling($winreBackup.Bytes / 1MB) + 500
-    Write-Host "Verified readable Winre.wim (MSWIM, $([math]::Round($winreBackup.Bytes / 1MB, 1)) MB). Required size: $requiredMB MB." -ForegroundColor Green
+    Write-Host "Verified readable Winre.wim via DISM + MSWIM ($([math]::Round($winreBackup.Bytes / 1MB, 1)) MB). Required size: $requiredMB MB." -ForegroundColor Green
     Write-Host "SHA-256: $($winreBackup.Sha256)" -ForegroundColor Gray
 
-    # Precondition: verify contiguous unallocated space
-    $diskRefresh = Get-Disk -Number $disk.Number -ErrorAction Stop
-    $freeMB = [math]::Floor($diskRefresh.LargestFreeExtent / 1MB)
-    Write-Host "Available contiguous unallocated space on Disk $($disk.Number): $freeMB MB"
-    if ($freeMB -lt $requiredMB) {
-        throw "Precondition failed: Insufficient contiguous unallocated space ($freeMB MB available, $requiredMB MB required)."
+    # Precondition: verify trailing unallocated extent location & size
+    $tailExtent = Get-TrailingUnallocatedExtent -DiskNumber $disk.Number -OsPartNum $osPart.PartitionNumber
+    Write-Host "Trailing unallocated extent on Disk $($disk.Number): $($tailExtent.SizeMB) MB (after Partition $($tailExtent.LastPartNum), IsAfterOS=$($tailExtent.IsAfterOS))."
+    if (-not $tailExtent.IsAfterOS) {
+        throw "Precondition failed: Unallocated space is not at the end of Disk $($disk.Number) immediately after $($env:SystemDrive) (last partition is Partition $($tailExtent.LastPartNum)). Clean up trailing partitions in Disk Management or use WinRE-Cleanup-Guided.bat."
+    }
+    if ($tailExtent.SizeMB -lt $requiredMB) {
+        throw "Precondition failed: Trailing unallocated space is $($tailExtent.SizeMB) MB, but $requiredMB MB is required."
     }
 
     # Create and format recovery partition
@@ -327,7 +390,7 @@ try {
     if ($copiedBackup.Sha256 -ne $winreBackup.Sha256) {
         throw "Integrity check failed: Copied Winre.wim SHA-256 ($($copiedBackup.Sha256)) does not match original ($($winreBackup.Sha256))."
     }
-    Write-Host "Verified copied Winre.wim integrity (SHA-256 match)." -ForegroundColor Green
+    Write-Host "Verified copied Winre.wim integrity (DISM + SHA-256 match)." -ForegroundColor Green
 
     # Register recovery image
     Write-Host ""
@@ -347,8 +410,10 @@ try {
         "remove letter=R",
         "exit"
     )
-    if ((Get-Volume -DriveLetter 'R' -ErrorAction SilentlyContinue) -or (Get-Partition -DiskNumber $disk.Number -PartitionNumber $recPartNum -ErrorAction Stop).DriveLetter) {
-        throw "Verification failed: Drive letter R: is still assigned."
+    $checkVol = Get-Volume -DriveLetter 'R' -ErrorAction SilentlyContinue
+    $checkPart = Get-Partition -DiskNumber $disk.Number -PartitionNumber $recPartNum -ErrorAction Stop
+    if ($checkVol -or $checkPart.DriveLetter -or (Get-NonGuidAccessPaths -Partition $checkPart).Count -gt 0) {
+        throw "Verification failed: Drive letter R: or non-GUID access path is still assigned."
     }
 
     Invoke-DiskPartScript @(
@@ -359,8 +424,8 @@ try {
         "exit"
     )
     $lockedPart = Get-Partition -DiskNumber $disk.Number -PartitionNumber $recPartNum -ErrorAction Stop
-    if ($lockedPart.GptType.ToLowerInvariant() -ne $GPT_RECOVERY -or -not $lockedPart.NoDefaultDriveLetter -or $lockedPart.DriveLetter) {
-        throw "Verification failed: Recovery partition GPT type or NoDefaultDriveLetter attribute not properly applied."
+    if ($lockedPart.GptType.ToLowerInvariant() -ne $GPT_RECOVERY -or -not $lockedPart.IsHidden -or -not $lockedPart.NoDefaultDriveLetter -or $lockedPart.DriveLetter) {
+        throw "Verification failed: Recovery partition GPT type or hidden/NoDefaultDriveLetter attributes not properly applied."
     }
 
     # Enable WinRE
@@ -385,7 +450,7 @@ try {
     if ($finalRe.DiskNumber -ne $disk.Number -or $finalRe.PartNumber -ne $recPartNum) {
         throw "Final verification failed: WinRE location ($($finalRe.Location)) does not point to Disk $($disk.Number) Partition $recPartNum."
     }
-    if ($finalPart.GptType.ToLowerInvariant() -ne $GPT_RECOVERY -or -not $finalPart.NoDefaultDriveLetter) {
+    if ($finalPart.GptType.ToLowerInvariant() -ne $GPT_RECOVERY -or -not $finalPart.IsHidden -or -not $finalPart.NoDefaultDriveLetter) {
         throw "Final verification failed: Recovery partition GPT attributes are invalid."
     }
 
