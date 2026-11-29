@@ -341,7 +341,7 @@ If you'd rather not type all of this out manually, there are two ready-made batc
 
 ### Automatic mode — does everything for you
 
-Reviews your disk, asks two safety confirmation prompts, then runs the full WinRE rebuild without you needing to type another command.
+Reviews your disk, disables WinRE, verifies you have enough unallocated space (Winre.wim + 500 MB), and runs the full recovery partition rebuild automatically — deleting stale `ReAgent.xml`, removing `R:` before enabling WinRE, and locking the GPT attributes.
 
 ```powershell
 Invoke-WebRequest `
@@ -355,7 +355,7 @@ Right-click `WinRE-Auto-Cleanup.bat` on your Desktop → **Run as administrator*
 
 ### Guided mode — walks you through it step by step
 
-Pauses at each stage so you can read the output and decide before anything changes. Good if you want to understand exactly what's happening along the way.
+Disables WinRE first, lets you interactively select and delete unused OEM/recovery partitions (with built-in protection so you can't accidentally delete EFI, MSR, or `C:`), pauses while you extend `C:` in Disk Management, and then rebuilds and verifies WinRE step by step.
 
 ```powershell
 Invoke-WebRequest `
