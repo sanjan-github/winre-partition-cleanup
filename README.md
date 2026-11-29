@@ -341,7 +341,7 @@ If you'd rather not type all of this out manually, there are two ready-made batc
 
 ### Automatic mode — does everything for you
 
-Reviews your disk, disables WinRE, verifies you have enough unallocated space (Winre.wim + 500 MB), and runs the full recovery partition rebuild automatically — deleting stale `ReAgent.xml`, removing `R:` before enabling WinRE, and locking the GPT attributes.
+Automatically detects your Windows installation disk (never assuming Disk 0 or `C:`), inspects GPT layout and active WinRE status, disables WinRE and verifies `Winre.wim` is safely backed up, checks that enough contiguous unallocated space is ready (`Winre.wim` + 500 MB), and runs the full WinRE rebuild with post-step verification.
 
 ```powershell
 Invoke-WebRequest `
@@ -355,7 +355,7 @@ Right-click `WinRE-Auto-Cleanup.bat` on your Desktop → **Run as administrator*
 
 ### Guided mode — walks you through it step by step
 
-Disables WinRE first, lets you interactively select and delete unused OEM/recovery partitions (with built-in protection so you can't accidentally delete EFI, MSR, or `C:`), pauses while you extend `C:` in Disk Management, and then rebuilds and verifies WinRE step by step.
+Uses PowerShell under the hood to automatically detect your Windows system disk, classify every partition by GPT type, and match `reagentc /info` to your active WinRE partition. It verifies `Winre.wim` is backed up, lets you inspect and confirm deletion of eligible recovery/OEM partitions (while blocking EFI, MSR, System, Boot, and OS partitions), pauses so you can extend your Windows partition in Disk Management, and then rebuilds and verifies WinRE.
 
 ```powershell
 Invoke-WebRequest `
