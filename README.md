@@ -8,6 +8,8 @@ Reclaim wasted SSD space locked up in unused OEM recovery partitions—and rebui
 
 ## Table of Contents
 
+- [Quick start — download the scripts](#quick-start--download-the-scripts)
+- [Which script should I use?](#which-script-should-i-use)
 - [Why this guide exists](#why-this-guide-exists)
 - [Before you start (5-minute safety check)](#before-you-start-5-minute-safety-check)
 - [How to tell which partitions are actually useless](#how-to-tell-which-partitions-are-actually-useless)
@@ -17,6 +19,76 @@ Reclaim wasted SSD space locked up in unused OEM recovery partitions—and rebui
 - [Before and after](#before-and-after)
 - [How this fix was discovered](#how-this-fix-was-discovered)
 - [Disclaimer & License](#disclaimer--license)
+
+---
+
+## Quick start — download the scripts
+
+Both scripts live in this repo. The easiest way to grab them is straight from PowerShell — no need to clone the whole repo or navigate GitHub.
+
+> **Important:** Run the commands below in a **regular PowerShell window** (not Admin). The scripts themselves will ask for elevation when you launch them.
+
+### Option A — Automatic mode (recommended for most people)
+
+Handles everything for you once you confirm you're ready. Just review the info it shows, answer two safety prompts, and let it do the work.
+
+```powershell
+# Download WinRE-Auto-Cleanup.bat to your Desktop
+Invoke-WebRequest `
+  -Uri "https://raw.githubusercontent.com/sanjan-github/winre-partition-cleanup/main/bat%20files/Auto-bat-file/WinRE-Auto-Cleanup.bat" `
+  -OutFile "$env:USERPROFILE\Desktop\WinRE-Auto-Cleanup.bat"
+```
+
+Then right-click `WinRE-Auto-Cleanup.bat` on your Desktop → **Run as administrator**.
+
+---
+
+### Option B — Guided mode (if you prefer to stay in control)
+
+Walks you through each stage step by step, pausing at key points so you can verify before anything happens.
+
+```powershell
+# Download WinRE-Cleanup-Guided.bat to your Desktop
+Invoke-WebRequest `
+  -Uri "https://raw.githubusercontent.com/sanjan-github/winre-partition-cleanup/main/bat%20files/Guided-bat-file/WinRE-Cleanup-Guided.bat" `
+  -OutFile "$env:USERPROFILE\Desktop\WinRE-Cleanup-Guided.bat"
+```
+
+Then right-click `WinRE-Cleanup-Guided.bat` on your Desktop → **Run as administrator**.
+
+---
+
+### Download both at once
+
+If you'd like to have both on hand:
+
+```powershell
+# Download both scripts to your Desktop in one go
+$base = "https://raw.githubusercontent.com/sanjan-github/winre-partition-cleanup/main/bat%20files"
+
+Invoke-WebRequest `
+  -Uri "$base/Auto-bat-file/WinRE-Auto-Cleanup.bat" `
+  -OutFile "$env:USERPROFILE\Desktop\WinRE-Auto-Cleanup.bat"
+
+Invoke-WebRequest `
+  -Uri "$base/Guided-bat-file/WinRE-Cleanup-Guided.bat" `
+  -OutFile "$env:USERPROFILE\Desktop\WinRE-Cleanup-Guided.bat"
+
+Write-Host "Both scripts saved to your Desktop." -ForegroundColor Green
+```
+
+---
+
+## Which script should I use?
+
+| | Auto | Guided |
+|:--|:--|:--|
+| **Who it's for** | Most users who want a clean, hands-off fix | Users who want to verify each step or learn what's happening |
+| **What it does** | Checks everything, asks two Y/N safety prompts, then runs the full WinRE rebuild automatically | Pauses at each stage so you can inspect the output before continuing |
+| **Prerequisite** | You've already removed unused OEM partitions and have unallocated space ready | You can remove OEM partitions and prepare space interactively alongside the script |
+| **Time** | ~2 minutes of active attention | ~5–10 minutes (reading + confirming each step) |
+
+**Not sure?** Start with the **Guided** version. It's just as safe and you'll understand exactly what changed on your disk when you're done.
 
 ---
 
