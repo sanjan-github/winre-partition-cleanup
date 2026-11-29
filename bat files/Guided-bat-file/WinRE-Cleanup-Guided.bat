@@ -637,7 +637,6 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "reagentc /enable failed with exit code $LASTEXITCODE."
     }
-    $script:WinreDisabledByUs = $false
 
     # Step 9 - Final verification (No False Success)
     Write-Section "STEP 5: FINAL VERIFICATION"
@@ -655,6 +654,8 @@ try {
     if ($finalPart.GptType.ToLowerInvariant() -ne $GPT_RECOVERY -or -not $finalPart.IsHidden -or -not $finalPart.NoDefaultDriveLetter) {
         throw "Final verification failed: Recovery partition GPT attributes are invalid."
     }
+
+    $script:WinreDisabledByUs = $false
 
     Write-Host "Final partition layout on Disk $($disk.Number):" -ForegroundColor Cyan
     foreach ($c in (Get-ClassifiedPartitions -DiskNumber $disk.Number -SysDriveLetter $sysDrive -OsPartNum $osPart.PartitionNumber -ReInfo $finalRe)) {

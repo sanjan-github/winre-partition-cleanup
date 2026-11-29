@@ -435,7 +435,6 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "reagentc /enable failed with exit code $LASTEXITCODE."
     }
-    $script:WinreDisabledByUs = $false
 
     # Final verification (No False Success)
     Write-Section "FINAL VERIFICATION"
@@ -453,6 +452,8 @@ try {
     if ($finalPart.GptType.ToLowerInvariant() -ne $GPT_RECOVERY -or -not $finalPart.IsHidden -or -not $finalPart.NoDefaultDriveLetter) {
         throw "Final verification failed: Recovery partition GPT attributes are invalid."
     }
+
+    $script:WinreDisabledByUs = $false
 
     Write-Host ""
     Write-Host "SUCCESS: WinRE is enabled on Disk $($disk.Number) Partition $recPartNum ($finalSizeMB MB)." -ForegroundColor Green
