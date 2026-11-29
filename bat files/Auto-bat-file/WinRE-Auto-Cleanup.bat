@@ -61,10 +61,13 @@ function Invoke-DiskPartScript([string[]]$Lines) {
         $text = ($out | Out-String)
         $out | ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
         if ($rc -ne 0) {
+            $errLines = ($out | Where-Object { $_ -match '(?i)(error|failed|not valid|not allowed|cannot|denied|There is no)' }) -join ' | '
+            if ($errLines) { throw "DiskPart failed (exit $rc): $errLines" }
             throw "DiskPart exited with code $rc."
         }
-        if ($text -match '(?i)(DiskPart has encountered an error|Virtual Disk Service error|There is no |is not valid|is not allowed|cannot |failed)') {
-            throw "DiskPart output reported an error even though exit code was 0."
+        $badLines = @($out | Where-Object { $_ -match '(?i)(DiskPart has encountered an error|Virtual Disk Service error|There is no |is not valid|is not allowed|cannot |failed|Access is denied|The arguments specified)' })
+        if ($badLines.Count -gt 0) {
+            throw "DiskPart command-level error: $($badLines -join ' | ')"
         }
     } finally {
         if (Test-Path $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
@@ -117,6 +120,15 @@ function Test-ValidWinreImage([string]$Path) {
         $fs.Dispose()
     }
     $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+
+    # Structural WIM validation via DISM
+    $dismOut = & dism.exe /Get-WimInfo /WimFile:"$Path" 2>&1
+    $dismRc = $LASTEXITCODE
+    $dismText = ($dismOut | Out-String)
+    if ($dismRc -ne 0 -or $dismText -notmatch 'Index\s*:\s*1') {
+        throw "WinRE structural WIM validation failed via DISM (exit $dismRc)."
+    }
+
     return [PSCustomObject]@{
         Path   = $Path
         Bytes  = [int64]$item.Length

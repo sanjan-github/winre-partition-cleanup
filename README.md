@@ -67,7 +67,7 @@ Not all recovery partitions are equal. Here's the quick breakdown:
 
 **The two-step verification before you delete anything:**
 
-1. Run `reagentc /info` — Windows will tell you the exact partition number it's currently using for recovery. Anything else on the drive is fair game.
+1. Run `reagentc /info` — Windows will tell you the exact disk and partition number it's currently using for recovery. Other partitions on the drive are **not** automatically disposable — they may contain OEM factory reset images, vendor diagnostic tools, or user data, so always inspect them before deleting anything.
 2. Inside DiskPart, run `select partition <N>` then `detail partition` on any partition you're unsure about. Vendor partitions usually have labels like `Image` or `RECOVERY` that make it obvious what they were for.
 
 ---

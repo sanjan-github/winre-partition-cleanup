@@ -62,10 +62,13 @@ function Invoke-DiskPartScript([string[]]$Lines) {
         $text = ($out | Out-String)
         $out | ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
         if ($rc -ne 0) {
+            $errLines = ($out | Where-Object { $_ -match '(?i)(error|failed|not valid|not allowed|cannot|denied|There is no)' }) -join ' | '
+            if ($errLines) { throw "DiskPart failed (exit $rc): $errLines" }
             throw "DiskPart exited with code $rc."
         }
-        if ($text -match '(?i)(DiskPart has encountered an error|Virtual Disk Service error|There is no |is not valid|is not allowed|cannot |failed)') {
-            throw "DiskPart output reported an error even though exit code was 0."
+        $badLines = @($out | Where-Object { $_ -match '(?i)(DiskPart has encountered an error|Virtual Disk Service error|There is no |is not valid|is not allowed|cannot |failed|Access is denied|The arguments specified)' })
+        if ($badLines.Count -gt 0) {
+            throw "DiskPart command-level error: $($badLines -join ' | ')"
         }
     } finally {
         if (Test-Path $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
@@ -119,6 +122,15 @@ function Test-ValidWinreImage([string]$Path) {
         $fs.Dispose()
     }
     $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+
+    # Structural WIM validation via DISM
+    $dismOut = & dism.exe /Get-WimInfo /WimFile:"$Path" 2>&1
+    $dismRc = $LASTEXITCODE
+    $dismText = ($dismOut | Out-String)
+    if ($dismRc -ne 0 -or $dismText -notmatch 'Index\s*:\s*1') {
+        throw "WinRE structural WIM validation failed via DISM (exit $dismRc)."
+    }
+
     return [PSCustomObject]@{
         Path   = $Path
         Bytes  = [int64]$item.Length
@@ -126,7 +138,7 @@ function Test-ValidWinreImage([string]$Path) {
     }
 }
 
-function Get-ClassifiedPartitions([int]$DiskNumber, [string]$SysDriveLetter, [int]$OsPartNum, [PSCustomObject]$ReInfo) {
+function Get-ClassifiedPartitions([int]$DiskNumber, [string]$SysDriveLetter, [int]$OsPartNum, [PSCustomObject]$ReInfo, [Nullable[int]]$OrigWinreDisk = $null, [Nullable[int]]$OrigWinrePart = $null) {
     $parts = Get-Partition -DiskNumber $DiskNumber | Sort-Object PartitionNumber
     $result = @()
     foreach ($p in $parts) {
@@ -137,6 +149,7 @@ function Get-ClassifiedPartitions([int]$DiskNumber, [string]$SysDriveLetter, [in
         $gpt    = if ($p.GptType) { $p.GptType.ToLowerInvariant() } else { "" }
 
         $isActiveWinRE = ($ReInfo.DiskNumber -eq $DiskNumber -and $ReInfo.PartNumber -eq $p.PartitionNumber)
+        $wasOrigWinRE  = ($OrigWinreDisk -eq $DiskNumber -and $OrigWinrePart -eq $p.PartitionNumber)
         $isOsPart = ($p.PartitionNumber -eq $OsPartNum) -or ($p.DriveLetter -and ($p.DriveLetter.ToString().ToUpperInvariant() -eq $SysDriveLetter.ToUpperInvariant()))
 
         $role = "Unknown / Unclassified (Blocked)"
@@ -150,11 +163,15 @@ function Get-ClassifiedPartitions([int]$DiskNumber, [string]$SysDriveLetter, [in
         } elseif ($isOsPart -or $p.IsBoot) {
             $role = "Windows OS ($letter) (Protected)"
         } elseif ($gpt -eq $GPT_RECOVERY) {
-            # Only explicit GPT Recovery partitions without a mounted drive letter are eligible
-            if ($letter) {
-                $role = "Recovery with Drive Letter $letter (Protected)"
+            # Fail closed: require both IsHidden and NoDefaultDriveLetter, and no drive letter
+            if ($letter -or -not $p.IsHidden -or -not $p.NoDefaultDriveLetter) {
+                $role = "Recovery with anomalous/exposed attributes (Protected)"
             } elseif ($isActiveWinRE) {
                 $role = "Recovery [ACTIVE WinRE]"
+                $protected = $false
+                $eligibleRecovery = $true
+            } elseif ($wasOrigWinRE) {
+                $role = "Recovery [Previously ACTIVE WinRE - now parked]"
                 $protected = $false
                 $eligibleRecovery = $true
             } else {
@@ -184,6 +201,7 @@ function Get-ClassifiedPartitions([int]$DiskNumber, [string]$SysDriveLetter, [in
             IsSystem             = [bool]$p.IsSystem
             IsBoot               = [bool]$p.IsBoot
             IsActiveWinRE        = $isActiveWinRE
+            WasOriginalWinRE     = $wasOrigWinRE
             IsProtected          = $protected
             IsEligibleRecovery   = $eligibleRecovery
         }
@@ -213,6 +231,9 @@ function Assert-SafeToDelete([int]$DiskNumber, [int]$PartNumber, [string]$SysDri
     if ($gpt -ne $GPT_RECOVERY) {
         throw "Pre-deletion check BLOCKED: Partition $PartNumber GPT type ($gpt) is not a GPT Recovery Partition."
     }
+    if (-not $p.IsHidden -or -not $p.NoDefaultDriveLetter) {
+        throw "Pre-deletion check BLOCKED: Partition $PartNumber is missing required recovery attributes (IsHidden=$($p.IsHidden), NoDefaultDriveLetter=$($p.NoDefaultDriveLetter))."
+    }
     if ($p.IsSystem -or $p.IsBoot -or $p.Type -in @('System', 'Reserved')) {
         throw "Pre-deletion check BLOCKED: Partition $PartNumber has System/Boot/Reserved status."
     }
@@ -221,9 +242,6 @@ function Assert-SafeToDelete([int]$DiskNumber, [int]$PartNumber, [string]$SysDri
     }
     if ($p.Size -ne $ExpectedSize) {
         throw "Pre-deletion check BLOCKED: Partition $PartNumber size changed unexpectedly ($($p.Size) vs $ExpectedSize)."
-    }
-    if (-not $p.NoDefaultDriveLetter) {
-        Write-Host "  Note: NoDefaultDriveLetter is False on Partition $PartNumber." -ForegroundColor Yellow
     }
 }
 
@@ -275,9 +293,11 @@ try {
     Write-Host "BitLocker status ($($env:SystemDrive)):" -ForegroundColor Gray
     & manage-bde.exe -status $env:SystemDrive | Out-Host
 
-    # Step 4 & 5 - Discover partitions & identify active WinRE
+    # Step 4 & 5 - Discover partitions & preserve original active WinRE identity
     $reInfo = Get-ReagentInfo
-    $classified = Get-ClassifiedPartitions -DiskNumber $disk.Number -SysDriveLetter $sysDrive -OsPartNum $osPart.PartitionNumber -ReInfo $reInfo
+    $script:OriginalWinreDisk = $reInfo.DiskNumber
+    $script:OriginalWinrePart = $reInfo.PartNumber
+    $classified = Get-ClassifiedPartitions -DiskNumber $disk.Number -SysDriveLetter $sysDrive -OsPartNum $osPart.PartitionNumber -ReInfo $reInfo -OrigWinreDisk $script:OriginalWinreDisk -OrigWinrePart $script:OriginalWinrePart
 
     Write-Section "PARTITIONS FOUND (DISK $($disk.Number))"
     foreach ($c in $classified) {
@@ -325,7 +345,7 @@ try {
     Write-Section "STEP 2: CLEAN UP UNUSED RECOVERY PARTITIONS"
     while ($true) {
         $reInfo = Get-ReagentInfo
-        $classified = Get-ClassifiedPartitions -DiskNumber $disk.Number -SysDriveLetter $sysDrive -OsPartNum $osPart.PartitionNumber -ReInfo $reInfo
+        $classified = Get-ClassifiedPartitions -DiskNumber $disk.Number -SysDriveLetter $sysDrive -OsPartNum $osPart.PartitionNumber -ReInfo $reInfo -OrigWinreDisk $script:OriginalWinreDisk -OrigWinrePart $script:OriginalWinrePart
         $eligible = @($classified | Where-Object { $_.IsEligibleRecovery })
 
         if ($eligible.Count -eq 0) {
